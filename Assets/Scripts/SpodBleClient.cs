@@ -56,6 +56,10 @@ namespace startechplus.ble.examples
         // peripheralId -> name cache used to avoid duplicate UI entries
         private readonly Dictionary<string, string> discoveredDevices = new Dictionary<string, string>();
 
+        // ======= SWITCH CURRENT STATE =======
+        // Stores the latest current reading (in amps) for each switch, keyed by switch index (0-63)
+        private readonly Dictionary<int, float> switchCurrentAmps = new Dictionary<int, float>();
+
         // ======= Native passkey poll state (ADDED) =======
         // Coroutine and last seen native passkey to support Android native SMP passkey retrieval
         private Coroutine passkeyPollCoroutine = null;
@@ -681,6 +685,11 @@ namespace startechplus.ble.examples
             {
                 ParsePcmStatus(data);
             }
+            // 🔥 SWITCH STATUS — check full type byte (not nibble) since 0xB6 uniquely identifies this packet
+            else if (type == TYPE_SWITCH_STATUS) // 0xB6
+            {
+                ParseSwitchStatus(data);
+            }
         }
 
 
@@ -1065,6 +1074,63 @@ namespace startechplus.ble.examples
 
             if (voltageText != null) voltageText.text = $"{voltage:F1} V";
             if (currentText != null) currentText.text = $"{temperature:F1} °C";
+        }
+
+        void ParseSwitchStatus(byte[] data)
+        {
+            updateLog("ParseSwitchStatus RAW: " + BitConverter.ToString(data));
+
+            // Frame sanity: STX+SEQ+TYPE+DSTMAC(3)+LEN+~LEN+SRCMAC(3)+PAYLOAD(8)+CRC(2)+ETX = 22 bytes minimum
+            if (data == null || data.Length < 22)
+            {
+                updateLog($"ParseSwitchStatus: too short ({data?.Length ?? 0}), need 22");
+                Debug.Log($"ParseSwitchStatus: too short ({data?.Length ?? 0}), need 22");
+                return;
+            }
+            if (data[0] != 0x02 || data[^1] != 0x03)
+            {
+                updateLog("ParseSwitchStatus: bad framing (STX/ETX)");
+                Debug.Log("ParseSwitchStatus: bad framing (STX/ETX)");
+                return;
+            }
+
+            byte len = data[6];
+            byte nlen = data[7];
+            if (((byte)(len ^ 0xFF)) != nlen)
+            {
+                updateLog($"ParseSwitchStatus: LEN mismatch len=0x{len:X2} ~len=0x{nlen:X2}");
+                Debug.Log($"ParseSwitchStatus: LEN mismatch len=0x{len:X2} ~len=0x{nlen:X2}");
+                return;
+            }
+
+            // Packet layout: header(8) + SRCMAC(3) + payload(8) + CRC(2) + ETX
+            // SRCMAC at [8..10], payload starts at [11]
+            int payloadStart = 11;
+
+            // switch_status_t payload layout:
+            // [0] switch index (0-63)
+            // [1] activation type
+            // [2] owner address
+            // [3] icon_id
+            // [4-5] current (little-endian uint16, in milliamps)
+            // [6-7] additional color/data bytes
+            byte switchIndex = data[payloadStart + 0];
+
+            // Extract current: little-endian uint16 at payload[4..5], value in milliamps → convert to amps
+            ushort rawCurrent = (ushort)(data[payloadStart + 4] | (data[payloadStart + 5] << 8));
+            float amps = rawCurrent / 1000f;
+
+            Debug.Log($"SWITCH_STATUS idx={switchIndex} current={amps:F3}A");
+            updateLog($"SWITCH[{switchIndex}] → {amps:F3} A");
+
+            // Store the current value for this switch
+            switchCurrentAmps[switchIndex] = amps;
+
+            // Update the switch button's current text in the UI (uses SwitchNumber2 text element)
+            if (SPODSwitchPanel.sPODSwitchPanelRef != null)
+            {
+                SPODSwitchPanel.sPODSwitchPanelRef.SetSwitchCurrentText(switchIndex, $"{amps:F2} A");
+            }
         }
 
         // Config packet (0x02) command constants
